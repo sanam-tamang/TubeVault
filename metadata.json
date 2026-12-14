@@ -1,0 +1,6 @@
+{
+  "name": "TubeVault",
+  "description": "Automated client-side YouTube video backup studio with in-browser SQLite tracking and local folder sync.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
