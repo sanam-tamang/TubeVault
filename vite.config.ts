@@ -83,7 +83,6 @@ export default defineConfig(() => {
         devOptions: {
           enabled: true,
           type: 'module',
-          suppressWarnings: true,
         },
       }),
       // Copies src/assets into dist/ so root-relative URLs like

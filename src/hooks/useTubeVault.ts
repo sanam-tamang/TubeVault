@@ -45,6 +45,34 @@ export interface ToastMessage {
   text: string;
 }
 
+async function showUploadNotification(title: string, body: string): Promise<void> {
+  if (typeof window === 'undefined' || !('Notification' in window)) return;
+  if (Notification.permission !== 'granted') return;
+
+  const options: NotificationOptions = {
+    body,
+    icon: './pwa-192x192.png',
+  };
+
+  try {
+    if ('serviceWorker' in navigator) {
+      const registration = await navigator.serviceWorker.getRegistration();
+      if (registration?.showNotification) {
+        await registration.showNotification(title, options);
+        return;
+      }
+    }
+  } catch {
+    // Fall back to window Notification constructor when Service Worker notification is unavailable
+  }
+
+  try {
+    new Notification(title, options);
+  } catch {
+    // Ignore environments where window.Notification constructor is disallowed
+  }
+}
+
 export function useTubeVault() {
   const [isReady, setIsReady] = useState(false);
   const [initError, setInitError] = useState<string | null>(null);
@@ -439,7 +467,11 @@ export function useTubeVault() {
 
         if (sqliteDb.getSettings().notifyOnComplete && 'Notification' in window) {
           if (Notification.permission === 'default') {
-            void Notification.requestPermission();
+            try {
+              void Notification.requestPermission().catch(() => {});
+            } catch {
+              // Ignore browsers where Notification.requestPermission throws
+            }
           }
         }
 
@@ -822,14 +854,11 @@ export function useTubeVault() {
         `Uploaded "${nextVideo.title}" (${nextVideo.privacyStatus}) to YouTube.`,
       );
 
-      if (
-        currentSettings.notifyOnComplete &&
-        'Notification' in window &&
-        Notification.permission === 'granted'
-      ) {
-        new Notification('TubeVault Upload Complete', {
-          body: `"${nextVideo.title}" is now ${nextVideo.privacyStatus} on YouTube.`,
-        });
+      if (currentSettings.notifyOnComplete) {
+        void showUploadNotification(
+          'TubeVault Upload Complete',
+          `"${nextVideo.title}" is now ${nextVideo.privacyStatus} on YouTube.`,
+        );
       }
     } catch (err) {
       if ((err as Error)?.name === 'AbortError') {
