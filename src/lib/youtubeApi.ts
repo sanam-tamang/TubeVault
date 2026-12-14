@@ -4,6 +4,7 @@ import {parseIsoDuration} from './videoFingerprint';
 export const YOUTUBE_SCOPES = [
   'https://www.googleapis.com/auth/youtube.upload',
   'https://www.googleapis.com/auth/youtube.force-ssl',
+  'https://www.googleapis.com/auth/userinfo.email',
 ].join(' ');
 
 interface GisTokenResponse {
@@ -14,7 +15,7 @@ interface GisTokenResponse {
 }
 
 interface GisTokenClient {
-  requestAccessToken: (overrideConfig?: {prompt?: string}) => void;
+  requestAccessToken: (overrideConfig?: {prompt?: string; hint?: string}) => void;
 }
 
 declare global {
@@ -25,6 +26,7 @@ declare global {
           initTokenClient: (config: {
             client_id: string;
             scope: string;
+            hint?: string;
             callback: (response: GisTokenResponse) => void;
             error_callback?: (error: {type?: string; message?: string}) => void;
           }) => GisTokenClient;
@@ -35,28 +37,51 @@ declare global {
   }
 }
 
+export class YouTubeApiError extends Error {
+  status: number;
+  constructor(message: string, status = 0) {
+    super(message);
+    this.status = status;
+  }
+}
+
 export function isGisLoaded(): boolean {
   return Boolean(window.google?.accounts?.oauth2?.initTokenClient);
 }
 
-export async function waitForGis(timeoutMs = 6000): Promise<void> {
+export async function waitForGis(timeoutMs = 7000): Promise<void> {
   const start = Date.now();
   while (!isGisLoaded()) {
     if (Date.now() - start > timeoutMs) {
       throw new Error(
-        'Google Identity Services script failed to load. Check your internet connection or ad blocker.',
+        'Google Sign-In library could not load. Please check your connection or disable script blockers.',
       );
     }
     await new Promise((r) => setTimeout(r, 120));
   }
 }
 
+export function formatFriendlyOAuthError(raw: string): string {
+  const lower = raw.toLowerCase();
+  if (lower.includes('access_denied') || lower.includes('403')) {
+    return 'Access denied. If this app is in Google OAuth Testing Mode, your email must be added as a Test User—or the app owner must publish the OAuth app to Production.';
+  }
+  if (lower.includes('popup_closed') || lower.includes('popup_failed')) {
+    return 'Google sign-in popup was closed or blocked by the browser.';
+  }
+  if (lower.includes('interaction_required') || lower.includes('consent_required')) {
+    return 'Your 7-day testing grant or Google session expired. Please sign in once to refresh access.';
+  }
+  return raw;
+}
+
 export async function requestYouTubeAccessToken(
   clientId: string,
   prompt: '' | 'consent' | 'select_account' = 'consent',
+  hint?: string,
 ): Promise<{accessToken: string; expiresAt: number}> {
   if (!clientId.trim()) {
-    throw new Error('Missing Google OAuth Client ID. Add your Web Client ID in Setup first.');
+    throw new Error('Google OAuth Client ID is missing.');
   }
   await waitForGis();
 
@@ -64,13 +89,14 @@ export async function requestYouTubeAccessToken(
     const tokenClient = window.google!.accounts!.oauth2!.initTokenClient({
       client_id: clientId.trim(),
       scope: YOUTUBE_SCOPES,
+      ...(hint ? {hint} : {}),
       callback: (resp: GisTokenResponse) => {
         if (resp.error) {
-          reject(new Error(resp.error_description || resp.error));
+          reject(new Error(formatFriendlyOAuthError(resp.error_description || resp.error)));
           return;
         }
         if (!resp.access_token) {
-          reject(new Error('Google OAuth did not return an access token.'));
+          reject(new Error('Google did not return an access token.'));
           return;
         }
         const expiresInSec = Number(resp.expires_in || 3600);
@@ -80,11 +106,15 @@ export async function requestYouTubeAccessToken(
         });
       },
       error_callback: (err) => {
-        reject(new Error(err.message || err.type || 'OAuth popup closed or blocked.'));
+        const msg = err.message || err.type || 'OAuth popup closed or blocked.';
+        reject(new Error(formatFriendlyOAuthError(msg)));
       },
     });
 
-    tokenClient.requestAccessToken({prompt});
+    tokenClient.requestAccessToken({
+      prompt,
+      ...(hint ? {hint} : {}),
+    });
   });
 }
 
@@ -93,7 +123,20 @@ export function revokeYouTubeToken(accessToken: string | null): void {
   try {
     window.google?.accounts?.oauth2?.revoke(accessToken);
   } catch {
-    // Ignore revoke errors on cleanup
+    // Ignore revoke errors
+  }
+}
+
+export async function fetchUserEmail(accessToken: string): Promise<string> {
+  try {
+    const res = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+      headers: {Authorization: `Bearer ${accessToken}`},
+    });
+    if (!res.ok) return '';
+    const json = await res.json();
+    return String(json.email || '');
+  } catch {
+    return '';
   }
 }
 
@@ -108,7 +151,10 @@ export async function fetchMyChannel(accessToken: string): Promise<ChannelProfil
   );
   if (!res.ok) {
     const errText = await res.text();
-    throw new Error(`YouTube channels.list failed (${res.status}): ${errText}`);
+    throw new YouTubeApiError(
+      `YouTube channels.list failed (${res.status}): ${errText}`,
+      res.status,
+    );
   }
   const data = await res.json();
   const item = data.items?.[0];
@@ -166,7 +212,10 @@ export async function fetchChannelVideos(
     if (!res.ok) {
       if (res.status === 404) break;
       const errText = await res.text();
-      throw new Error(`Failed to list channel uploads (${res.status}): ${errText}`);
+      throw new YouTubeApiError(
+        `Failed to list channel uploads (${res.status}): ${errText}`,
+        res.status,
+      );
     }
     const json = await res.json();
     for (const item of json.items || []) {
@@ -233,7 +282,10 @@ export async function updateYouTubePrivacy(
   });
   if (!res.ok) {
     const errText = await res.text();
-    throw new Error(`Failed to update privacy (${res.status}): ${errText}`);
+    throw new YouTubeApiError(
+      `Failed to update privacy (${res.status}): ${errText}`,
+      res.status,
+    );
   }
 }
 
@@ -269,11 +321,14 @@ export async function updateYouTubeMetadata(
   });
   if (!res.ok) {
     const errText = await res.text();
-    throw new Error(`Failed to update video metadata (${res.status}): ${errText}`);
+    throw new YouTubeApiError(
+      `Failed to update video metadata (${res.status}): ${errText}`,
+      res.status,
+    );
   }
 }
 
-const CHUNK_SIZE = 4 * 1024 * 1024; // 4 MB (multiple of 256 KB required by YouTube resumable API)
+const CHUNK_SIZE = 4 * 1024 * 1024; // 4 MB (multiple of 256 KB)
 
 async function queryUploadedOffset(
   uploadUrl: string,
@@ -304,7 +359,6 @@ async function queryUploadedOffset(
     return {offset: 0};
   }
 
-  // Session expired or invalid (e.g. 404/410)
   return {offset: -1};
 }
 
@@ -380,7 +434,10 @@ export async function uploadVideoResumable(params: {
 
     if (!initRes.ok) {
       const errText = await initRes.text();
-      throw new Error(`Upload init failed (${initRes.status}): ${errText}`);
+      throw new YouTubeApiError(
+        `Upload init failed (${initRes.status}): ${errText}`,
+        initRes.status,
+      );
     }
 
     const location = initRes.headers.get('Location');
@@ -436,7 +493,10 @@ export async function uploadVideoResumable(params: {
     }
 
     const errText = await putRes.text();
-    throw new Error(`Chunk upload failed (${putRes.status}): ${errText}`);
+    throw new YouTubeApiError(
+      `Chunk upload failed (${putRes.status}): ${errText}`,
+      putRes.status,
+    );
   }
 
   throw new Error('Upload loop completed without receiving a YouTube video ID.');

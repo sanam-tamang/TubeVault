@@ -10,6 +10,14 @@ export type UploadStatus =
 
 export type NavTab = 'library' | 'queue' | 'database' | 'setup';
 
+export type ClientIdSource = 'env' | 'sqlite' | 'none';
+
+export type AuthSessionState =
+  | 'signed_out'
+  | 'active'
+  | 'refreshing'
+  | 'reauth_required';
+
 export interface VideoRecord {
   id: string;
   fingerprint: string;
@@ -43,11 +51,23 @@ export interface ChannelProfile {
 
 export interface AppSettings {
   googleClientId: string;
+  clientIdSource: ClientIdSource;
+  envClientId: string;
+  sqliteClientId: string;
   defaultPrivacy: PrivacyStatus;
   autoUploadEnabled: boolean;
   pollIntervalSec: number;
   notifyOnComplete: boolean;
+  rememberSession: boolean;
   categoryId: string;
+}
+
+export interface EncryptedOAuthSession {
+  userEmail: string;
+  expiresAt: number;
+  encryptedToken: string;
+  iv: string;
+  updatedAt: string;
 }
 
 export interface SyncLogEntry {

@@ -3,6 +3,8 @@ import sqlWasmBrowserUrl from 'sql.js/dist/sql-wasm-browser.wasm?url';
 import type {
   AppSettings,
   ChannelProfile,
+  ClientIdSource,
+  EncryptedOAuthSession,
   PrivacyStatus,
   SyncLogEntry,
   UploadStatus,
@@ -51,6 +53,15 @@ const SCHEMA_SQL = `
     value TEXT NOT NULL
   );
 
+  CREATE TABLE IF NOT EXISTS oauth_session (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    user_email TEXT NOT NULL DEFAULT '',
+    expires_at INTEGER NOT NULL DEFAULT 0,
+    encrypted_token TEXT NOT NULL DEFAULT '',
+    iv TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+  );
+
   CREATE TABLE IF NOT EXISTS sync_logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     event_type TEXT NOT NULL,
@@ -96,15 +107,19 @@ class TubeVaultSqlite {
     return this.db;
   }
 
+  private getEnvClientId(): string {
+    return ((import.meta.env.VITE_GOOGLE_CLIENT_ID as string | undefined) || '').trim();
+  }
+
   private ensureDefaultSettings(): void {
     const db = this.getDb();
-    const envClientId = (import.meta.env.VITE_GOOGLE_CLIENT_ID as string | undefined) || '';
     const defaults: Array<[string, string]> = [
-      ['google_client_id', envClientId],
+      ['google_client_id', ''],
       ['default_privacy', 'private'],
       ['auto_upload_enabled', 'true'],
       ['poll_interval_sec', '30'],
       ['notify_on_complete', 'true'],
+      ['remember_session', 'true'],
       ['category_id', '22'],
     ];
 
@@ -348,6 +363,50 @@ class TubeVaultSqlite {
     this.schedulePersist();
   }
 
+  saveOAuthSession(session: EncryptedOAuthSession): void {
+    const db = this.getDb();
+    const stmt = db.prepare(`
+      INSERT INTO oauth_session (id, user_email, expires_at, encrypted_token, iv, updated_at)
+      VALUES (1, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        user_email = excluded.user_email,
+        expires_at = excluded.expires_at,
+        encrypted_token = excluded.encrypted_token,
+        iv = excluded.iv,
+        updated_at = excluded.updated_at
+    `);
+    stmt.run([
+      session.userEmail,
+      session.expiresAt,
+      session.encryptedToken,
+      session.iv,
+      session.updatedAt,
+    ]);
+    stmt.free();
+    this.schedulePersist();
+  }
+
+  loadOAuthSession(): EncryptedOAuthSession | null {
+    const db = this.getDb();
+    const stmt = db.prepare('SELECT * FROM oauth_session WHERE id = 1 LIMIT 1');
+    const row = stmt.step() ? stmt.getAsObject() : null;
+    stmt.free();
+    if (!row) return null;
+    return {
+      userEmail: String(row.user_email || ''),
+      expiresAt: Number(row.expires_at || 0),
+      encryptedToken: String(row.encrypted_token || ''),
+      iv: String(row.iv || ''),
+      updatedAt: String(row.updated_at || ''),
+    };
+  }
+
+  clearOAuthSession(): void {
+    const db = this.getDb();
+    db.run('DELETE FROM oauth_session');
+    this.schedulePersist();
+  }
+
   getSettings(): AppSettings {
     const db = this.getDb();
     const stmt = db.prepare('SELECT key, value FROM app_settings');
@@ -358,14 +417,30 @@ class TubeVaultSqlite {
     }
     stmt.free();
 
-    const envClientId = (import.meta.env.VITE_GOOGLE_CLIENT_ID as string | undefined) || '';
+    const sqliteClientId = (raw.google_client_id || '').trim();
+    const envClientId = this.getEnvClientId();
+
+    // Priority: SQLite saved Client ID first; if empty, fall back to .env VITE_GOOGLE_CLIENT_ID.
+    let googleClientId = '';
+    let clientIdSource: ClientIdSource = 'none';
+    if (sqliteClientId) {
+      googleClientId = sqliteClientId;
+      clientIdSource = 'sqlite';
+    } else if (envClientId) {
+      googleClientId = envClientId;
+      clientIdSource = 'env';
+    }
 
     return {
-      googleClientId: raw.google_client_id || envClientId,
+      googleClientId,
+      clientIdSource,
+      envClientId,
+      sqliteClientId,
       defaultPrivacy: (raw.default_privacy as PrivacyStatus) || 'private',
       autoUploadEnabled: raw.auto_upload_enabled !== 'false',
       pollIntervalSec: Number(raw.poll_interval_sec || '30') || 30,
       notifyOnComplete: raw.notify_on_complete !== 'false',
+      rememberSession: raw.remember_session !== 'false',
       categoryId: raw.category_id || '22',
     };
   }
@@ -392,7 +467,6 @@ class TubeVaultSqlite {
     );
     stmt.run([eventType, message, videoId, new Date().toISOString()]);
     stmt.free();
-    // Keep log table tidy (max 250 entries)
     db.run(
       'DELETE FROM sync_logs WHERE id NOT IN (SELECT id FROM sync_logs ORDER BY id DESC LIMIT 250)',
     );

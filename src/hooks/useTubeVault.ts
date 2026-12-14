@@ -1,4 +1,5 @@
 import {useCallback, useEffect, useRef, useState} from 'react';
+import {decryptSessionToken, encryptSessionToken} from '../lib/cryptoSession';
 import {
   loadDirectoryHandleFromIdb,
   saveDirectoryHandleToIdb,
@@ -13,15 +14,18 @@ import {
 import {
   fetchChannelVideos,
   fetchMyChannel,
+  fetchUserEmail,
   requestYouTubeAccessToken,
   revokeYouTubeToken,
   updateYouTubeMetadata,
   updateYouTubePrivacy,
   uploadVideoResumable,
+  YouTubeApiError,
 } from '../lib/youtubeApi';
 import type {
   ActiveTransferProgress,
   AppSettings,
+  AuthSessionState,
   ChannelProfile,
   PrivacyStatus,
   SyncLogEntry,
@@ -49,17 +53,23 @@ export function useTubeVault() {
   const [channel, setChannel] = useState<ChannelProfile | null>(null);
   const [settings, setSettings] = useState<AppSettings>({
     googleClientId: '',
+    clientIdSource: 'none',
+    envClientId: '',
+    sqliteClientId: '',
     defaultPrivacy: 'private',
     autoUploadEnabled: true,
     pollIntervalSec: 30,
     notifyOnComplete: true,
+    rememberSession: true,
     categoryId: '22',
   });
   const [syncLogs, setSyncLogs] = useState<SyncLogEntry[]>([]);
 
-  // In-memory OAuth token (never written to localStorage/sessionStorage)
+  // Encrypted-in-SQLite + in-memory OAuth session
   const [accessToken, setAccessToken] = useState<string | null>(null);
   const [tokenExpiresAt, setTokenExpiresAt] = useState<number | null>(null);
+  const [sessionEmail, setSessionEmail] = useState<string>('');
+  const [authState, setAuthState] = useState<AuthSessionState>('signed_out');
   const [isConnectingAuth, setIsConnectingAuth] = useState(false);
   const [isSyncingChannel, setIsSyncingChannel] = useState(false);
 
@@ -81,19 +91,15 @@ export function useTubeVault() {
   const isUploadingRef = useRef(false);
   const wakeLockRef = useRef<WakeLockSentinel | null>(null);
 
-  // Toast notifications
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
-  const pushToast = useCallback(
-    (tone: ToastMessage['tone'], text: string) => {
-      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-      setToasts((prev) => [...prev.slice(-3), {id, tone, text}]);
-      window.setTimeout(() => {
-        setToasts((prev) => prev.filter((t) => t.id !== id));
-      }, 4800);
-    },
-    [],
-  );
+  const pushToast = useCallback((tone: ToastMessage['tone'], text: string) => {
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    setToasts((prev) => [...prev.slice(-3), {id, tone, text}]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 5200);
+  }, []);
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -110,7 +116,56 @@ export function useTubeVault() {
     accessToken && tokenExpiresAt && tokenExpiresAt > Date.now() + 30_000,
   );
 
-  // Initialize SQLite + restore directory handle from IndexedDB
+  const persistEncryptedSession = useCallback(
+    async (token: string, expiresAt: number, email: string) => {
+      const current = sqliteDb.getSettings();
+      if (!current.rememberSession) return;
+      const encrypted = await encryptSessionToken(token);
+      if (!encrypted) return;
+      sqliteDb.saveOAuthSession({
+        userEmail: email,
+        expiresAt,
+        encryptedToken: encrypted.ciphertext,
+        iv: encrypted.iv,
+        updatedAt: new Date().toISOString(),
+      });
+    },
+    [],
+  );
+
+  // Silent token renewal using cached user email hint (works if Google browser cookie & consent are still valid)
+  const attemptSilentRefresh = useCallback(
+    async (hintEmail?: string): Promise<string | null> => {
+      const currentSettings = sqliteDb.getSettings();
+      const clientId = currentSettings.googleClientId.trim();
+      const email = hintEmail ?? sessionEmail;
+      if (!clientId || !email) return null;
+
+      setAuthState('refreshing');
+      try {
+        const {accessToken: nextToken, expiresAt} = await requestYouTubeAccessToken(
+          clientId,
+          '',
+          email,
+        );
+        setAccessToken(nextToken);
+        setTokenExpiresAt(expiresAt);
+        setAuthState('active');
+        await persistEncryptedSession(nextToken, expiresAt, email);
+        sqliteDb.addSyncLog('auth', `Silently renewed YouTube session for ${email}.`);
+        refreshFromSqlite();
+        return nextToken;
+      } catch {
+        setAccessToken(null);
+        setTokenExpiresAt(null);
+        setAuthState('reauth_required');
+        return null;
+      }
+    },
+    [persistEncryptedSession, refreshFromSqlite, sessionEmail],
+  );
+
+  // Initialize SQLite, restore directory handle, and restore or silently renew OAuth session
   useEffect(() => {
     let cancelled = false;
     (async () => {
@@ -118,6 +173,65 @@ export function useTubeVault() {
         await sqliteDb.init();
         if (cancelled) return;
         refreshFromSqlite();
+
+        const loadedSettings = sqliteDb.getSettings();
+        const savedChannel = sqliteDb.getChannelProfile();
+        const savedSession = sqliteDb.loadOAuthSession();
+
+        if (savedSession) {
+          setSessionEmail(savedSession.userEmail);
+          if (
+            loadedSettings.rememberSession &&
+            savedSession.encryptedToken &&
+            savedSession.iv &&
+            savedSession.expiresAt > Date.now() + 60_000
+          ) {
+            const decrypted = await decryptSessionToken(
+              savedSession.encryptedToken,
+              savedSession.iv,
+            );
+            if (decrypted && !cancelled) {
+              setAccessToken(decrypted);
+              setTokenExpiresAt(savedSession.expiresAt);
+              setAuthState('active');
+            }
+          } else if (
+            loadedSettings.rememberSession &&
+            savedSession.userEmail &&
+            loadedSettings.googleClientId
+          ) {
+            // Token expired while tab was closed -> try silent renewal with stored account hint
+            if (!cancelled) {
+              setAuthState('refreshing');
+              try {
+                const {accessToken: refreshed, expiresAt} = await requestYouTubeAccessToken(
+                  loadedSettings.googleClientId,
+                  '',
+                  savedSession.userEmail,
+                );
+                if (!cancelled) {
+                  setAccessToken(refreshed);
+                  setTokenExpiresAt(expiresAt);
+                  setAuthState('active');
+                  await persistEncryptedSession(refreshed, expiresAt, savedSession.userEmail);
+                  sqliteDb.addSyncLog(
+                    'auth',
+                    `Restored YouTube session silently for ${savedSession.userEmail}.`,
+                  );
+                  refreshFromSqlite();
+                }
+              } catch {
+                if (!cancelled) {
+                  setAuthState(savedChannel ? 'reauth_required' : 'signed_out');
+                }
+              }
+            }
+          } else if (savedChannel) {
+            setAuthState('reauth_required');
+          }
+        } else if (savedChannel) {
+          setAuthState('reauth_required');
+        }
 
         const supportsFs = typeof window !== 'undefined' && 'showDirectoryPicker' in window;
         if (!supportsFs) {
@@ -135,7 +249,7 @@ export function useTubeVault() {
             setFolderPermission(perm === 'granted' ? 'granted' : 'prompt');
           }
         }
-        setIsReady(true);
+        if (!cancelled) setIsReady(true);
       } catch (err) {
         if (!cancelled) {
           setInitError(err instanceof Error ? err.message : 'Failed to initialize SQLite WASM.');
@@ -145,38 +259,68 @@ export function useTubeVault() {
     return () => {
       cancelled = true;
     };
-  }, [refreshFromSqlite]);
+  }, [persistEncryptedSession, refreshFromSqlite]);
 
   const updateSetting = useCallback(
     <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => {
-      const dbKeyMap: Record<keyof AppSettings, string> = {
-        googleClientId: 'google_client_id',
+      const dbKeyMap: Partial<Record<keyof AppSettings, string>> = {
         defaultPrivacy: 'default_privacy',
         autoUploadEnabled: 'auto_upload_enabled',
         pollIntervalSec: 'poll_interval_sec',
         notifyOnComplete: 'notify_on_complete',
+        rememberSession: 'remember_session',
         categoryId: 'category_id',
       };
-      sqliteDb.setSetting(dbKeyMap[key], String(value));
+      const dbKey = dbKeyMap[key];
+      if (!dbKey) return;
+      sqliteDb.setSetting(dbKey, String(value));
+      if (key === 'rememberSession' && value === false) {
+        sqliteDb.clearOAuthSession();
+      }
       setSettings(sqliteDb.getSettings());
     },
     [],
   );
 
+  const saveCustomClientId = useCallback(
+    (clientId: string) => {
+      sqliteDb.setSetting('google_client_id', clientId.trim());
+      setSettings(sqliteDb.getSettings());
+    },
+    [],
+  );
+
+  const resetToEnvClientId = useCallback(() => {
+    sqliteDb.setSetting('google_client_id', '');
+    setSettings(sqliteDb.getSettings());
+  }, []);
+
   // Sync YouTube channel & existing uploads into SQLite
   const syncChannelUploads = useCallback(
     async (overrideToken?: string) => {
-      const token = overrideToken || accessToken;
+      let token = overrideToken || accessToken;
       if (!token) {
-        pushToast('warning', 'Connect your YouTube channel first to sync uploads.');
+        pushToast('warning', 'Sign in with Google first to sync your YouTube channel.');
         return;
       }
 
       setIsSyncingChannel(true);
       try {
-        const profile = await fetchMyChannel(token);
-        sqliteDb.saveChannelProfile(profile);
+        let profile: ChannelProfile;
+        try {
+          profile = await fetchMyChannel(token);
+        } catch (err) {
+          if (err instanceof YouTubeApiError && err.status === 401) {
+            const renewed = await attemptSilentRefresh();
+            if (!renewed) throw err;
+            token = renewed;
+            profile = await fetchMyChannel(token);
+          } else {
+            throw err;
+          }
+        }
 
+        sqliteDb.saveChannelProfile(profile);
         const remoteVideos = await fetchChannelVideos(token, profile.uploadsPlaylistId, 4);
         let addedCount = 0;
         let updatedCount = 0;
@@ -225,12 +369,12 @@ export function useTubeVault() {
 
         sqliteDb.addSyncLog(
           'channel_sync',
-          `Synced channel "${profile.title}": ${addedCount} new channel videos cataloged, ${updatedCount} existing entries reconciled.`,
+          `Synced "${profile.title}": ${addedCount} new channel videos, ${updatedCount} reconciled.`,
         );
         refreshFromSqlite();
         pushToast(
           'success',
-          `Channel synced (${remoteVideos.length} YouTube uploads indexed in SQLite).`,
+          `Channel synced (${remoteVideos.length} YouTube videos tracked in SQLite).`,
         );
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Channel sync failed.';
@@ -241,26 +385,57 @@ export function useTubeVault() {
         setIsSyncingChannel(false);
       }
     },
-    [accessToken, pushToast, refreshFromSqlite],
+    [accessToken, attemptSilentRefresh, pushToast, refreshFromSqlite],
   );
 
-  // Connect Google / YouTube via client-side GIS OAuth2
+  // Interactive Google Sign-In
   const connectYouTube = useCallback(
-    async (silentOnly = false): Promise<string | null> => {
+    async (preferSelectAccount = false): Promise<string | null> => {
       const clientId = sqliteDb.getSettings().googleClientId.trim();
       if (!clientId) {
-        pushToast('warning', 'Enter your Google OAuth Client ID in Setup before connecting.');
+        pushToast('warning', 'Google OAuth Client ID is not configured yet.');
         return null;
       }
       setIsConnectingAuth(true);
       try {
-        const {accessToken: nextToken, expiresAt} = await requestYouTubeAccessToken(
-          clientId,
-          silentOnly ? '' : 'consent',
+        // If user already signed in previously on this device, skip consent screen unless explicitly switching accounts
+        const promptMode = preferSelectAccount
+          ? 'select_account'
+          : sessionEmail
+            ? ''
+            : 'consent';
+
+        let tokenResult: {accessToken: string; expiresAt: number};
+        try {
+          tokenResult = await requestYouTubeAccessToken(
+            clientId,
+            promptMode,
+            preferSelectAccount ? undefined : sessionEmail || undefined,
+          );
+        } catch (err) {
+          // If silent/hint prompt failed because user needs consent (e.g. 7-day testing expiry), retry with 'consent'
+          if (promptMode === '') {
+            tokenResult = await requestYouTubeAccessToken(
+              clientId,
+              'consent',
+              sessionEmail || undefined,
+            );
+          } else {
+            throw err;
+          }
+        }
+
+        const email = (await fetchUserEmail(tokenResult.accessToken)) || sessionEmail;
+        setAccessToken(tokenResult.accessToken);
+        setTokenExpiresAt(tokenResult.expiresAt);
+        setSessionEmail(email);
+        setAuthState('active');
+        await persistEncryptedSession(tokenResult.accessToken, tokenResult.expiresAt, email);
+
+        sqliteDb.addSyncLog(
+          'auth',
+          `Signed in to YouTube${email ? ` (${email})` : ''}.`,
         );
-        setAccessToken(nextToken);
-        setTokenExpiresAt(expiresAt);
-        sqliteDb.addSyncLog('auth', 'Connected YouTube channel via client-side OAuth token.');
 
         if (sqliteDb.getSettings().notifyOnComplete && 'Notification' in window) {
           if (Notification.permission === 'default') {
@@ -268,34 +443,61 @@ export function useTubeVault() {
           }
         }
 
-        await syncChannelUploads(nextToken);
-        return nextToken;
+        await syncChannelUploads(tokenResult.accessToken);
+        return tokenResult.accessToken;
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'YouTube OAuth sign-in failed.';
-        if (!silentOnly) {
-          sqliteDb.addSyncLog('error', msg);
-          refreshFromSqlite();
-          pushToast('error', msg);
-        }
+        const msg = err instanceof Error ? err.message : 'YouTube sign-in failed.';
+        sqliteDb.addSyncLog('error', msg);
+        refreshFromSqlite();
+        pushToast('error', msg);
         return null;
       } finally {
         setIsConnectingAuth(false);
       }
     },
-    [pushToast, refreshFromSqlite, syncChannelUploads],
+    [persistEncryptedSession, pushToast, refreshFromSqlite, sessionEmail, syncChannelUploads],
   );
 
   const disconnectYouTube = useCallback(() => {
     revokeYouTubeToken(accessToken);
     setAccessToken(null);
     setTokenExpiresAt(null);
+    setSessionEmail('');
+    setAuthState('signed_out');
+    sqliteDb.clearOAuthSession();
     sqliteDb.clearChannelProfile();
-    sqliteDb.addSyncLog('auth', 'Disconnected YouTube OAuth session.');
+    sqliteDb.addSyncLog('auth', 'Signed out of YouTube session.');
     refreshFromSqlite();
-    pushToast('info', 'YouTube session disconnected. Local SQLite catalog preserved.');
+    pushToast('info', 'Signed out. Your local SQLite catalog is preserved.');
   }, [accessToken, pushToast, refreshFromSqlite]);
 
-  // Ingest local video files (from watched directory scan or drag-and-drop)
+  // Proactive silent token refresh 3 minutes before 1-hour expiry
+  useEffect(() => {
+    if (!tokenExpiresAt || !accessToken) return;
+    const refreshInMs = tokenExpiresAt - Date.now() - 180_000;
+    const expireInMs = tokenExpiresAt - Date.now();
+
+    const refreshTimer =
+      refreshInMs > 0
+        ? window.setTimeout(() => {
+            void attemptSilentRefresh();
+          }, refreshInMs)
+        : null;
+
+    const expireTimer = window.setTimeout(() => {
+      setAccessToken(null);
+      setTokenExpiresAt(null);
+      setAuthState('reauth_required');
+      pushToast('warning', 'Session expired after 1 hour. Click Reconnect to continue.');
+    }, Math.max(1000, expireInMs));
+
+    return () => {
+      if (refreshTimer !== null) window.clearTimeout(refreshTimer);
+      window.clearTimeout(expireTimer);
+    };
+  }, [accessToken, attemptSilentRefresh, pushToast, tokenExpiresAt]);
+
+  // Ingest local video files (from watched folder, drag-and-drop, or mobile gallery picker)
   const ingestFiles = useCallback(
     async (files: File[], sourceLabel = 'folder scan') => {
       const videoFiles = files.filter(isSupportedVideoFile);
@@ -307,7 +509,6 @@ export function useTubeVault() {
       const currentSettings = sqliteDb.getSettings();
       const canAutoQueue = currentSettings.autoUploadEnabled;
       let discovered = 0;
-      let linked = 0;
 
       for (const file of videoFiles) {
         const fingerprint = await computeFileFingerprint(file);
@@ -317,8 +518,6 @@ export function useTubeVault() {
 
         if (existing) {
           localFilesRef.current.set(existing.id, file);
-          linked++;
-          // If it was still local_new and auto-upload was turned on, queue it
           if (existing.uploadStatus === 'local_new' && canAutoQueue) {
             sqliteDb.updateVideoPartial(existing.id, {uploadStatus: 'queued'});
           }
@@ -366,19 +565,18 @@ export function useTubeVault() {
         );
         pushToast(
           'info',
-          `Found ${discovered} new video${discovered === 1 ? '' : 's'} — ${
-            canAutoQueue ? 'added to upload queue' : 'saved in SQLite catalog'
+          `Added ${discovered} video${discovered === 1 ? '' : 's'} — ${
+            canAutoQueue ? 'queued for upload' : 'saved in catalog'
           }.`,
         );
       }
 
       refreshFromSqlite();
-      return {discovered, linked};
+      return {discovered, linked: videoFiles.length - discovered};
     },
     [pushToast, refreshFromSqlite],
   );
 
-  // Scan the currently authorized directory handle
   const scanWatchedFolder = useCallback(
     async (handleOverride?: DirectoryHandleWithPermissions) => {
       const handle = handleOverride || directoryHandle;
@@ -428,7 +626,7 @@ export function useTubeVault() {
     if (!('showDirectoryPicker' in window)) {
       pushToast(
         'warning',
-        'Your browser does not support persistent folder picking. Use "Add Video Files" or drag-and-drop instead.',
+        'Persistent folder watching is supported on desktop Chrome/Edge. On mobile or Safari, tap "Choose Videos" to pick from your gallery.',
       );
       return;
     }
@@ -515,7 +713,6 @@ export function useTubeVault() {
     if (!isTokenValid || !accessToken) return;
 
     const allVideos = sqliteDb.getVideos();
-    // Pick next queued video that has a local File handle in memory
     const nextVideo = allVideos.find(
       (v) => v.uploadStatus === 'queued' && localFilesRef.current.has(v.id),
     );
@@ -528,13 +725,12 @@ export function useTubeVault() {
     const controller = new AbortController();
     abortControllerRef.current = controller;
 
-    // Acquire Screen Wake Lock while uploading
     try {
       if ('wakeLock' in navigator && !wakeLockRef.current) {
         wakeLockRef.current = await navigator.wakeLock.request('screen');
       }
     } catch {
-      // Wake lock optional
+      // Optional
     }
 
     sqliteDb.updateVideoPartial(nextVideo.id, {
@@ -554,43 +750,61 @@ export function useTubeVault() {
 
     try {
       const currentSettings = sqliteDb.getSettings();
-      const {youtubeVideoId} = await uploadVideoResumable({
-        accessToken,
-        file,
-        metadata: {
-          title: nextVideo.title,
-          description: nextVideo.description,
-          tags: nextVideo.tags
-            .split(',')
-            .map((t) => t.trim())
-            .filter(Boolean),
-          privacyStatus: nextVideo.privacyStatus,
-          categoryId: currentSettings.categoryId,
-        },
-        existingSessionUri: nextVideo.uploadSessionUri,
-        onSessionCreated: (uri) => {
-          sqliteDb.updateVideoPartial(nextVideo.id, {uploadSessionUri: uri});
-        },
-        onProgress: (bytesUploaded, totalBytes, speedBytesPerSec) => {
-          sqliteDb.updateVideoPartial(nextVideo.id, {bytesUploaded});
-          setActiveTransfer({
-            videoId: nextVideo.id,
-            bytesUploaded,
-            totalBytes,
-            percent: totalBytes > 0 ? Math.min(100, Math.round((bytesUploaded / totalBytes) * 100)) : 0,
-            speedBytesPerSec,
-            paused: false,
-          });
-        },
-        signal: controller.signal,
-      });
+      let tokenToUse = accessToken;
+
+      const runUpload = (tok: string) =>
+        uploadVideoResumable({
+          accessToken: tok,
+          file,
+          metadata: {
+            title: nextVideo.title,
+            description: nextVideo.description,
+            tags: nextVideo.tags
+              .split(',')
+              .map((t) => t.trim())
+              .filter(Boolean),
+            privacyStatus: nextVideo.privacyStatus,
+            categoryId: currentSettings.categoryId,
+          },
+          existingSessionUri: nextVideo.uploadSessionUri,
+          onSessionCreated: (uri) => {
+            sqliteDb.updateVideoPartial(nextVideo.id, {uploadSessionUri: uri});
+          },
+          onProgress: (bytesUploaded, totalBytes, speedBytesPerSec) => {
+            sqliteDb.updateVideoPartial(nextVideo.id, {bytesUploaded});
+            setActiveTransfer({
+              videoId: nextVideo.id,
+              bytesUploaded,
+              totalBytes,
+              percent:
+                totalBytes > 0 ? Math.min(100, Math.round((bytesUploaded / totalBytes) * 100)) : 0,
+              speedBytesPerSec,
+              paused: false,
+            });
+          },
+          signal: controller.signal,
+        });
+
+      let result: {youtubeVideoId: string};
+      try {
+        result = await runUpload(tokenToUse);
+      } catch (err) {
+        if (err instanceof YouTubeApiError && err.status === 401) {
+          const renewed = await attemptSilentRefresh();
+          if (!renewed) throw err;
+          tokenToUse = renewed;
+          result = await runUpload(tokenToUse);
+        } else {
+          throw err;
+        }
+      }
 
       const publishedAt = new Date().toISOString();
-      const youtubeUrl = `https://www.youtube.com/watch?v=${youtubeVideoId}`;
+      const youtubeUrl = `https://www.youtube.com/watch?v=${result.youtubeVideoId}`;
 
       sqliteDb.updateVideoPartial(nextVideo.id, {
         uploadStatus: 'published',
-        youtubeVideoId,
+        youtubeVideoId: result.youtubeVideoId,
         youtubeUrl,
         bytesUploaded: file.size,
         uploadSessionUri: null,
@@ -642,14 +856,13 @@ export function useTubeVault() {
         try {
           await wakeLockRef.current.release();
         } catch {
-          // Ignore wake lock release error
+          // Ignore
         }
         wakeLockRef.current = null;
       }
     }
-  }, [accessToken, isReady, isTokenValid, pushToast, refreshFromSqlite]);
+  }, [accessToken, attemptSilentRefresh, isReady, isTokenValid, pushToast, refreshFromSqlite]);
 
-  // Trigger queue runner whenever videos or auth token change
   useEffect(() => {
     if (!isReady || !isTokenValid || isUploadingRef.current) return;
     const hasRunnable = videos.some(
@@ -660,29 +873,12 @@ export function useTubeVault() {
     }
   }, [isReady, isTokenValid, videos, processNextInQueue]);
 
-  // Token expiry countdown / silent renewal prompt
-  useEffect(() => {
-    if (!tokenExpiresAt || !accessToken) return;
-    const msLeft = tokenExpiresAt - Date.now();
-    if (msLeft <= 0) {
-      setAccessToken(null);
-      setTokenExpiresAt(null);
-      return;
-    }
-    const timer = window.setTimeout(() => {
-      setAccessToken(null);
-      setTokenExpiresAt(null);
-      pushToast('warning', 'YouTube OAuth access token expired. Reconnect to continue uploading.');
-    }, msLeft);
-    return () => window.clearTimeout(timer);
-  }, [accessToken, tokenExpiresAt, pushToast]);
-
   const queueVideoUpload = useCallback(
     (videoId: string) => {
       if (!localFilesRef.current.has(videoId)) {
         pushToast(
           'warning',
-          'Local file handle is not loaded in this tab. Re-scan your watched folder or drop the file again.',
+          'Local file is not loaded in this tab. Re-scan your folder or re-select the video.',
         );
         return;
       }
@@ -723,12 +919,16 @@ export function useTubeVault() {
       if (!target) return;
 
       if (target.youtubeVideoId) {
-        if (!accessToken || !isTokenValid) {
-          pushToast('warning', 'Reconnect YouTube to update visibility on an uploaded video.');
+        let token = accessToken;
+        if (!token || !isTokenValid) {
+          token = await attemptSilentRefresh();
+        }
+        if (!token) {
+          pushToast('warning', 'Sign in with Google to update visibility on YouTube.');
           return;
         }
         try {
-          await updateYouTubePrivacy(accessToken, target.youtubeVideoId, nextPrivacy);
+          await updateYouTubePrivacy(token, target.youtubeVideoId, nextPrivacy);
           sqliteDb.updateVideoPartial(videoId, {privacyStatus: nextPrivacy});
           sqliteDb.addSyncLog(
             'privacy',
@@ -736,7 +936,7 @@ export function useTubeVault() {
             videoId,
           );
           refreshFromSqlite();
-          pushToast('success', `"${target.title}" visibility updated to ${nextPrivacy}.`);
+          pushToast('success', `"${target.title}" is now ${nextPrivacy}.`);
         } catch (err) {
           const msg = err instanceof Error ? err.message : 'Failed to update YouTube privacy.';
           sqliteDb.addSyncLog('error', msg, videoId);
@@ -753,7 +953,7 @@ export function useTubeVault() {
         refreshFromSqlite();
       }
     },
-    [accessToken, isTokenValid, pushToast, refreshFromSqlite],
+    [accessToken, attemptSilentRefresh, isTokenValid, pushToast, refreshFromSqlite],
   );
 
   const saveVideoDetails = useCallback(
@@ -765,11 +965,15 @@ export function useTubeVault() {
       if (!target) return;
 
       if (target.youtubeVideoId) {
-        if (!accessToken || !isTokenValid) {
-          pushToast('warning', 'Reconnect YouTube to push metadata updates.');
+        let token = accessToken;
+        if (!token || !isTokenValid) {
+          token = await attemptSilentRefresh();
+        }
+        if (!token) {
+          pushToast('warning', 'Sign in with Google to push metadata updates.');
           return;
         }
-        await updateYouTubeMetadata(accessToken, target.youtubeVideoId, {
+        await updateYouTubeMetadata(token, target.youtubeVideoId, {
           title: updates.title,
           description: updates.description,
           tags: updates.tags
@@ -786,7 +990,7 @@ export function useTubeVault() {
       refreshFromSqlite();
       pushToast('success', 'Video details saved.');
     },
-    [accessToken, isTokenValid, pushToast, refreshFromSqlite, settings.categoryId],
+    [accessToken, attemptSilentRefresh, isTokenValid, pushToast, refreshFromSqlite, settings.categoryId],
   );
 
   const removeVideoFromCatalog = useCallback(
@@ -844,6 +1048,8 @@ export function useTubeVault() {
     syncLogs,
     accessToken,
     tokenExpiresAt,
+    sessionEmail,
+    authState,
     isTokenValid,
     isConnectingAuth,
     isSyncingChannel,
@@ -857,6 +1063,8 @@ export function useTubeVault() {
     dismissToast,
     pushToast,
     updateSetting,
+    saveCustomClientId,
+    resetToEnvClientId,
     connectYouTube,
     disconnectYouTube,
     syncChannelUploads,
